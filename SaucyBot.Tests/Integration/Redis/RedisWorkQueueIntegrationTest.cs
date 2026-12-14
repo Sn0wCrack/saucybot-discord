@@ -652,6 +652,52 @@ public sealed class RedisWorkQueueIntegrationTest : IAsyncLifetime
     }
 
     [Fact]
+    public async Task IdleReadsAndRecoveryPassesLeaveNoConsumerRecords()
+    {
+        const int polls = 25;
+        var redis = CreateRedisOptions("idle-consumers");
+        var client = CreateClient(redis);
+        await client.EnsureGroupAsync(TestContext.Current.CancellationToken);
+
+        for (var index = 0; index < polls; index++)
+        {
+            Assert.Null(await client.ReadNewAsync(
+                "idle-reader",
+                $"read-token-{index}",
+                TestContext.Current.CancellationToken));
+            Assert.Null(await client.ReclaimAsync(
+                "idle-recovery",
+                TimeSpan.Zero,
+                $"reclaim-token-{index}",
+                TestContext.Current.CancellationToken));
+        }
+
+        Assert.Empty(await Database.StreamConsumerInfoAsync(redis.StreamName, redis.ConsumerGroup));
+    }
+
+    [Fact]
+    public async Task EnsureGroupSucceedsForAnExistingGroupWhenTheServerIsOutOfMemory()
+    {
+        var redis = CreateRedisOptions("ensure-group-oom");
+        var client = CreateClient(redis);
+        await client.EnsureGroupAsync(TestContext.Current.CancellationToken);
+
+        await Database.ExecuteAsync("CONFIG", "SET", "maxmemory", "1");
+        try
+        {
+            // Writes are refused with OOM, as on a full production queue.
+            await Assert.ThrowsAsync<RedisBackpressureException>(
+                () => client.AddAsync(TestItem().Serialize(), TestContext.Current.CancellationToken));
+
+            await client.EnsureGroupAsync(TestContext.Current.CancellationToken);
+        }
+        finally
+        {
+            await Database.ExecuteAsync("CONFIG", "SET", "maxmemory", "536870912");
+        }
+    }
+
+    [Fact]
     public async Task UsesProductionNoEvictionPolicyWithoutEvictingSmallQueueStream()
     {
         var configuration = (RedisResult[])(await Database.ExecuteAsync("CONFIG", "GET", "maxmemory-policy"))!;
