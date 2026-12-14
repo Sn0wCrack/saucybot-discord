@@ -241,6 +241,76 @@ public sealed class StackExchangeRedisStreamClientTest
     }
 
     [Fact]
+    public async Task ReadNewAsync_WhenNoEntryIsReturned_DeletesTheOneOffConsumer()
+    {
+        ConfigureRead(Task.FromResult(Array.Empty<StreamEntry>()));
+        var client = CreateClient(Options(TimeSpan.FromSeconds(1)));
+
+        var result = await client.ReadNewAsync(Consumer, "opaque-token", TestContext.Current.CancellationToken);
+
+        Assert.Null(result);
+        await _database.Received(1).StreamDeleteConsumerAsync(
+            "saucybot:messages",
+            "testers",
+            RedisWorkQueue.ConsumerName(Consumer, "opaque-token"),
+            Arg.Any<CommandFlags>());
+    }
+
+    [Fact]
+    public async Task ReadNewAsync_WhenAnEntryIsReturned_KeepsTheConsumer()
+    {
+        ConfigureRead(Task.FromResult(new[] { SingleEntry() }));
+        var client = CreateClient(Options(TimeSpan.FromSeconds(1)));
+
+        var result = await client.ReadNewAsync(Consumer, "opaque-token", TestContext.Current.CancellationToken);
+
+        Assert.NotNull(result);
+        await _database.DidNotReceiveWithAnyArgs().StreamDeleteConsumerAsync(
+            default,
+            default,
+            default,
+            default);
+    }
+
+    [Fact]
+    public async Task ReadNewAsync_WhenConsumerCleanupFails_StillReturnsNull()
+    {
+        ConfigureRead(Task.FromResult(Array.Empty<StreamEntry>()));
+        _database
+            .StreamDeleteConsumerAsync(
+                Arg.Any<RedisKey>(),
+                Arg.Any<RedisValue>(),
+                Arg.Any<RedisValue>(),
+                Arg.Any<CommandFlags>())
+            .Returns(Task.FromException<long>(
+                new RedisTimeoutException(CommandFlags.None, "simulated cleanup timeout", CommandStatus.WaitingToBeSent)));
+        var client = CreateClient(Options(TimeSpan.FromSeconds(1)));
+
+        var result = await client.ReadNewAsync(Consumer, "opaque-token", TestContext.Current.CancellationToken);
+
+        Assert.Null(result);
+    }
+
+    [Fact]
+    public async Task EnsureGroupAsync_WhenTheStreamDoesNotExist_CreatesTheGroup()
+    {
+        _database
+            .StreamGroupInfoAsync(Arg.Any<RedisKey>(), Arg.Any<CommandFlags>())
+            .Returns(Task.FromException<StreamGroupInfo[]>(
+                new RedisServerException(RedisErrorKind.Unknown, CommandFlags.None, "ERR no such key")));
+        var client = CreateClient(Options(TimeSpan.FromSeconds(1)));
+
+        await client.EnsureGroupAsync(TestContext.Current.CancellationToken);
+
+        await _database.Received(1).StreamCreateConsumerGroupAsync(
+            "saucybot:messages",
+            "testers",
+            "0-0",
+            true,
+            Arg.Any<CommandFlags>());
+    }
+
+    [Fact]
     public void BuildConfiguration_SetsTheNativeCommandTimeout()
     {
         var configuration = ServiceRegistration.BuildConfiguration(
